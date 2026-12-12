@@ -1,14 +1,19 @@
-name: Daily MENA Automation Jobs Scraper v2
+name: Daily MENA Control Engineering Jobs
 
 on:
   schedule:
-    # 07:00 UTC = 09:00 Cairo time (EET)
+    # 07:00 UTC: 09:00 Cairo winter / 10:00 summer
     - cron: '0 7 * * *'
   workflow_dispatch:  # lets you trigger manually from GitHub UI
+
+concurrency:
+  group: job-tracker
+  cancel-in-progress: false
 
 jobs:
   scrape:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
 
     permissions:
       contents: write
@@ -25,7 +30,10 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install python-jobspy pandas requests beautifulsoup4
+          pip install -r requirements.txt
+
+      - name: Test tracker
+        run: python -m unittest -v
 
       - name: Run scraper
         run: python scraper.py
@@ -34,6 +42,6 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "GitHub Actions Bot"
-          git add jobs.db jobs_report.html
+          git add jobs.db jobs_report.html jobs.csv
           git diff --staged --quiet || git commit -m "🤖 Daily job update: $(date -u '+%Y-%m-%d')"
           git push

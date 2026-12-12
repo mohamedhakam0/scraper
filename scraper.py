@@ -1,7 +1,8 @@
+from __future__ import annotations
 """
 MENA Automation Companies Job Tracker  v3
 ──────────────────────────────────────────
-Pulls ALL jobs (any role) from target companies in MENA countries only.
+Tracks instrumentation and control engineering roles across employers in MENA.
 Strict location matching — no false positives like Romania.
 
 Sources:
@@ -15,6 +16,9 @@ Sources:
 """
 
 import re
+import argparse
+import hashlib
+from tracking import SEARCH_TERMS, classify_role, extract_experience, export_report
 import time
 import uuid
 import sqlite3
@@ -54,6 +58,9 @@ MENA_COUNTRIES = [
     ("Yemen",                ["yemen", "sanaa", "aden"]),
     ("Palestine",            ["palestine", "west bank", "gaza", "ramallah"]),
     ("Syria",                ["syria", "damascus", "aleppo"]),
+    ("Iran",                 ["iran", "tehran"]),
+    ("Israel",               ["israel", "tel aviv", "haifa"]),
+    ("Mauritania",           ["mauritania", "nouakchott"]),
 ]
 
 # Flat keyword list for fast matching
@@ -74,11 +81,6 @@ SIEMENS_MENA_COUNTRIES = [
 TARGET_COMPANIES = [
     "Honeywell", "ABB", "Emerson", "Rockwell Automation",
     "Siemens", "Schneider Electric", "Yokogawa",
-]
-
-SEARCH_TERMS = [
-    "engineer", "manager", "specialist", "technician",
-    "analyst", "consultant", "supervisor",
 ]
 
 HTTP_HEADERS = {
@@ -102,6 +104,15 @@ HTML_PATH  = "jobs_report.html"
 def detect_country(location_text: str) -> str | None:
     """Return MENA country display name if location_text matches, else None."""
     t = location_text.lower()
+    # Explicit country names take precedence over ambiguous city names.
+    for country, kws in MENA_COUNTRIES:
+        names = [country.lower(), kws[0]]
+        for name in names:
+            if re.search(r'(?<![a-z])' + re.escape(name) + r'(?![a-z])', t):
+                return country
+    # Avoid common overseas cities with the same name (e.g. Cairo, Illinois).
+    if re.search(r'\b(usa|united states|canada|illinois|virginia|romania|india|uk|united kingdom)\b', t):
+        return None
     for kw, country in KEYWORD_TO_COUNTRY.items():
         # Use word-boundary style check: keyword must appear as a standalone phrase
         # (not as a substring of another word — e.g. "oman" inside "roman")
@@ -127,7 +138,7 @@ def normalize(company, title, location, description, url, source, job_id=None):
         "company":     (company     or "").strip(),
         "location":    (location    or "").strip(),
         "country":     country,
-        "description": (description or "")[:3000],
+        "description": (description or ""),
         "job_url":     (url         or "").strip(),
         "date_posted": "",
         "date_found":  date.today().isoformat(),
@@ -155,40 +166,40 @@ def init_db():
             source      TEXT
         )
     """)
-    # Add country column if upgrading from older schema
-    try:
-        conn.execute("ALTER TABLE jobs ADD COLUMN country TEXT DEFAULT ''")
-    except Exception:
-        pass
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
+    for name, kind in {"country":"TEXT", "role":"TEXT", "experience_min":"INTEGER", "experience_max":"INTEGER", "experience":"TEXT", "experience_evidence":"TEXT", "last_seen":"TEXT"}.items():
+        if name not in columns:
+            conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
+    for jid, title, desc, loc in conn.execute("SELECT id,title,description,location FROM jobs").fetchall():
+        low, high, label, evidence = extract_experience(desc)
+        conn.execute("UPDATE jobs SET role=?, country=?, experience_min=?, experience_max=?, experience=?, experience_evidence=? WHERE id=?",
+                     (classify_role(title or '', desc or ''), detect_country(loc or ''), low, high, label, evidence, jid))
     conn.commit()
     return conn
 
 
-def save_jobs(conn, jobs: list) -> int:
+def save_jobs(conn, jobs):
     new_count = 0
     for job in jobs:
-        try:
-            conn.execute("""
-                INSERT OR IGNORE INTO jobs
-                (id, title, company, location, country, description,
-                 job_url, date_posted, date_found, source)
-                VALUES (?,?,?,?,?,?,?,?,?,?)
-            """, (
-                str(job.get("id",          ""))[:200],
-                str(job.get("title",       "")),
-                str(job.get("company",     "")),
-                str(job.get("location",    "")),
-                str(job.get("country",     "")),
-                str(job.get("description", ""))[:3000],
-                str(job.get("job_url",     "")),
-                str(job.get("date_posted", "")),
-                str(job.get("date_found",  date.today().isoformat())),
-                str(job.get("source",      "")),
-            ))
-            if conn.execute("SELECT changes()").fetchone()[0] > 0:
-                new_count += 1
-        except Exception as e:
-            print(f"  [DB ERROR] {e}")
+        job = dict(job)
+        role = classify_role(job.get('title',''), job.get('description',''))
+        country = detect_country(job.get('location',''))
+        if not role or not country or not job.get('job_url'):
+            continue
+        # URL is stable across queries; keep existing IDs for database upgrades.
+        url = job['job_url'].split('#')[0]
+        old = conn.execute('SELECT id FROM jobs WHERE job_url=? OR id=? LIMIT 1', (url, job.get('id',''))).fetchone()
+        job['id'] = old[0] if old else hashlib.sha256(url.encode()).hexdigest()
+        if old and not job.get('description'):
+            job['description'] = conn.execute('SELECT description FROM jobs WHERE id=?', (old[0],)).fetchone()[0] or ''
+        low, high, label, evidence = extract_experience(job.get('description',''))
+        job.update(role=role, country=country, experience_min=low, experience_max=high,
+                   experience=label, experience_evidence=evidence, last_seen=date.today().isoformat(), job_url=url)
+        keys = ['id','title','company','location','country','description','job_url','date_posted','date_found','source','role','experience_min','experience_max','experience','experience_evidence','last_seen']
+        updates = ','.join(f'{k}=excluded.{k}' for k in keys if k not in ('id','date_found','date_posted'))
+        updates += ",date_posted=COALESCE(NULLIF(excluded.date_posted,''),jobs.date_posted)"
+        conn.execute(f"INSERT INTO jobs ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)}) ON CONFLICT(id) DO UPDATE SET {updates}", [job.get(k, '') for k in keys])
+        new_count += old is None
     conn.commit()
     return new_count
 
@@ -321,9 +332,20 @@ def scrape_workday_company(cfg):
                 loc   = p.get("locationsText", "") or ""
                 path  = p.get("externalPath",  "")
                 job_url = f"{site_url}{path}"
+                description = ''
+                if classify_role(title) and (is_mena(loc) or 'locations' in loc.lower()):
+                    try:
+                        detail = requests.get(cxs_url.rsplit('/jobs', 1)[0] + path,
+                                              headers=HTTP_HEADERS, timeout=20)
+                        detail.raise_for_status()
+                        info = detail.json().get('jobPostingInfo', {})
+                        description = BeautifulSoup(info.get('jobDescription', ''), 'html.parser').get_text(' ', strip=True)
+                        loc = ', '.join(filter(None, [info.get('location', loc), *info.get('additionalLocations', [])]))
+                    except Exception as exc:
+                        print(f'  [DETAIL ERROR] {company}/{path}: {exc}')
                 if is_mena(loc):
                     found.append(normalize(
-                        company, title, loc, "",
+                        company, title, loc, description,
                         job_url, f"{company} Careers",
                         f"{tenant}_{path}",
                     ))
@@ -606,76 +628,42 @@ def scrape_schneider():
 # SCRAPER 6 — Job Boards (LinkedIn/Indeed/Bayt/Wuzzuf)
 # ─────────────────────────────────────────────
 
-def scrape_job_boards():
-    """
-    Simplified job board scraping — fewer queries to avoid rate limiting.
-    Searches each company once per MENA country on LinkedIn + Indeed only
-    (Bayt blocks with 403, so removed).
-    """
+def scrape_job_boards(countries=None, terms=None, sites=None, results_wanted=100, hours_old=720, delay=2):
     if not JOBSPY_AVAILABLE:
-        print("  [SKIP] python-jobspy not installed")
-        return []
-
-    print("\n[Job Boards] LinkedIn + Indeed …")
-    all_dfs = []
-
-    # Search each company with location context — much fewer total queries
-    mena_locations = ["Egypt", "Saudi Arabia", "UAE", "Qatar", "Kuwait", "Oman"]
-    companies = ["Honeywell", "ABB", "Emerson", "Rockwell Automation",
-                 "Siemens", "Schneider Electric", "Yokogawa"]
-
-    for company in companies:
-        for loc in mena_locations:
-            query = f"{company} jobs {loc}"
-            print(f"  🔍 '{query}'")
-            try:
-                df = jobspy_scrape(
-                    site_name=["linkedin", "indeed"],
-                    search_term=company,
-                    location=loc,
-                    results_wanted=20,
-                    hours_old=96,
-                    description_format="markdown",
-                )
-                if df is not None and not df.empty:
-                    all_dfs.append(df)
-            except Exception as e:
-                print(f"    [ERROR] {e}")
-            time.sleep(2)  # Longer delay to avoid rate limiting
-
-    if not all_dfs:
-        return []
-
-    import pandas as pd
-    combined = pd.concat(all_dfs, ignore_index=True)
-
+        raise RuntimeError('Install requirements.txt with Python 3.10+ to use job boards')
     results = []
-    for _, row in combined.iterrows():
-        loc = " ".join(filter(None, [
-            str(row.get("city", "")),
-            str(row.get("state", "")),
-            str(row.get("country", "")),
-            str(row.get("location", "")),
-        ]))
-        if not is_mena(loc):
-            continue
-        company_val = str(row.get("company", ""))
-        if not any(c.lower() in company_val.lower() for c in TARGET_COMPANIES):
-            continue
-        results.append({
-            "id":          str(row.get("id", row.get("job_url", "")))[:200],
-            "title":       str(row.get("title",    "")),
-            "company":     company_val,
-            "location":    loc.strip(),
-            "country":     detect_country(loc) or "",
-            "description": str(row.get("description", ""))[:3000],
-            "job_url":     str(row.get("job_url",   "")),
-            "date_posted": str(row.get("date_posted", "")),
-            "date_found":  date.today().isoformat(),
-            "source":      str(row.get("site", "jobspy")),
-        })
-
-    print(f"  → {len(results)} jobs from job boards")
+    supported_indeed = {'Egypt','Saudi Arabia','UAE','Qatar','Kuwait','Bahrain','Oman','Morocco','Israel'}
+    def clean(value):
+        return '' if value is None or pd.isna(value) else str(value)
+    for country in countries or [c for c, _ in MENA_COUNTRIES]:
+        for term in terms or SEARCH_TERMS:
+            for site in sites or ['linkedin','indeed','bayt']:
+                if site == 'indeed' and country not in supported_indeed:
+                    continue
+                print(f'  [{site}] {country}: {term}', flush=True)
+                try:
+                    kwargs = dict(site_name=[site], search_term=term,
+                                  location='United Arab Emirates' if country == 'UAE' else country,
+                                  results_wanted=results_wanted, hours_old=hours_old,
+                                  description_format='plain', fetch_description=True)
+                    if site == 'indeed':
+                        kwargs['country_indeed'] = 'United Arab Emirates' if country == 'UAE' else country
+                    df = jobspy_scrape(**kwargs)
+                    if df is not None:
+                        for _, row in df.iterrows():
+                            loc = ' '.join(clean(row.get(k)) for k in ['location','city','state','country']).strip()
+                            if detect_country(loc) != country:
+                                continue
+                            job = normalize(clean(row.get('company')), clean(row.get('title')), loc,
+                                            clean(row.get('description')), clean(row.get('job_url')),
+                                            site, clean(row.get('id')))
+                            job['date_posted'] = clean(row.get('date_posted'))
+                            results.append(job)
+                        for source, error in df.attrs.get('errors', {}).items():
+                            print(f'  [SOURCE ERROR] {source}: {error}')
+                except Exception as exc:
+                    print(f'  [SOURCE ERROR] {site}/{country}/{term}: {exc}')
+                time.sleep(delay)
     return results
 
 
@@ -684,738 +672,37 @@ def scrape_job_boards():
 # ─────────────────────────────────────────────
 
 def generate_html(conn):
-    rows = conn.execute("""
-        SELECT title, company, location, country, date_posted,
-               date_found, job_url, description, source
-        FROM jobs
-        ORDER BY date_found DESC, date_posted DESC
-        LIMIT 800
-    """).fetchall()
-
-    total_db = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
-
-    # Aggregate data for filters
-    countries = sorted(set(r[3] for r in rows if r[3]))
-    companies = sorted(set(r[1] for r in rows if r[1]))
-
-    cards = ""
-    for r in rows:
-        title, company, location, country, date_posted, \
-            date_found, url, desc, source = r
-        desc_clean   = (desc or "").replace("<", "&lt;").replace(">", "&gt;")
-        desc_preview = desc_clean[:380]
-        ellipsis     = "…" if len(desc_clean) > 380 else ""
-        dp = date_posted if date_posted and date_posted not in ("None","") else ""
-        country_tag  = f'<span class="tag country-tag">{country}</span>' if country else ""
-        dp_tag       = f'<span class="tag date-tag">{dp}</span>' if dp else ""
-
-        cards += f"""<div class="card"
-            data-company="{company}"
-            data-country="{country}"
-            data-posted="{date_posted or ''}"
-            data-found="{date_found}">
-  <div class="card-top">
-    <div class="company-pill">{company}</div>
-    <div class="source-label">{source or ''}</div>
-  </div>
-  <h3 class="card-title"><a href="{url}" target="_blank" rel="noopener">{title}</a></h3>
-  <div class="card-tags">
-    <span class="tag loc-tag">📍 {location}</span>
-    {country_tag}
-    {dp_tag}
-  </div>
-  <p class="card-desc">{desc_preview}{ellipsis}</p>
-  <a class="apply-link" href="{url}" target="_blank" rel="noopener">
-    View &amp; Apply <span class="arrow">→</span>
-  </a>
-</div>"""
-
-    country_opts  = "".join(f'<option value="{c}">{c}</option>' for c in countries)
-    company_opts  = "".join(f'<option value="{c}">{c}</option>' for c in companies)
-
-    # Pre-build company pills (can't use backslashes inside f-string expressions)
-    company_pills_html = "".join(
-        '<button class="cpill" onclick="setCompany(this, &quot;' + c + '&quot;)">' + c + '</button>'
-        for c in companies
-    )
-
-    # Pre-build date/update strings
-    last_updated_short = datetime.now().strftime('%d %b')
-    last_updated_full  = datetime.now().strftime('%Y-%m-%d %H:%M UTC')
-    rows_count         = len(rows)
-    countries_count    = len(countries)
-
-    html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MENA Jobs — Automation Companies</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Sans:ital,wght@0,300;0,400;0,500;1,300&display=swap" rel="stylesheet">
-<style>
-/* ── RESET & BASE ─────────────────────────────── */
-*, *::before, *::after {{ box-sizing: border-box; margin: 0; padding: 0; }}
-
-:root {{
-  --bg:        #080b10;
-  --surface:   #0d1117;
-  --surface2:  #131923;
-  --surface3:  #1a2233;
-  --border:    #1e2d40;
-  --border2:   #243347;
-  --accent:    #00d4ff;
-  --accent2:   #0099cc;
-  --accent-glow: rgba(0, 212, 255, 0.15);
-  --gold:      #f0c060;
-  --text:      #e8edf5;
-  --text2:     #8a9bb5;
-  --text3:     #526070;
-  --radius:    12px;
-  --radius-lg: 18px;
-  --font-display: 'Syne', sans-serif;
-  --font-body:    'DM Sans', sans-serif;
-  --transition: 0.22s cubic-bezier(0.4, 0, 0.2, 1);
-}}
-
-html {{ scroll-behavior: smooth; }}
-
-body {{
-  font-family: var(--font-body);
-  background: var(--bg);
-  color: var(--text);
-  min-height: 100vh;
-  background-image:
-    radial-gradient(ellipse 80% 50% at 50% -10%, rgba(0,180,255,0.07) 0%, transparent 70%),
-    radial-gradient(ellipse 40% 30% at 90% 20%, rgba(0,100,200,0.05) 0%, transparent 60%);
-}}
-
-/* ── HEADER ───────────────────────────────────── */
-.header {{
-  padding: 52px 40px 36px;
-  max-width: 1400px;
-  margin: 0 auto;
-  position: relative;
-}}
-
-.header-eyebrow {{
-  font-family: var(--font-display);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.2em;
-  text-transform: uppercase;
-  color: var(--accent);
-  margin-bottom: 16px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}}
-
-.header-eyebrow::before {{
-  content: '';
-  display: inline-block;
-  width: 28px;
-  height: 1.5px;
-  background: var(--accent);
-}}
-
-.header h1 {{
-  font-family: var(--font-display);
-  font-size: clamp(32px, 5vw, 58px);
-  font-weight: 800;
-  line-height: 1.05;
-  letter-spacing: -0.02em;
-  color: var(--text);
-  margin-bottom: 16px;
-}}
-
-.header h1 .highlight {{
-  background: linear-gradient(135deg, var(--accent) 0%, #60b8ff 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
-}}
-
-.header-sub {{
-  font-size: 15px;
-  color: var(--text2);
-  font-weight: 300;
-  max-width: 560px;
-  line-height: 1.65;
-}}
-
-/* ── STATS BAR ────────────────────────────────── */
-.stats-bar {{
-  max-width: 1400px;
-  margin: 0 auto 36px;
-  padding: 0 40px;
-  display: flex;
-  gap: 2px;
-}}
-
-.stat-card {{
-  flex: 1;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  padding: 20px 24px;
-  position: relative;
-  overflow: hidden;
-}}
-
-.stat-card:first-child {{ border-radius: var(--radius) 0 0 var(--radius); }}
-.stat-card:last-child  {{ border-radius: 0 var(--radius) var(--radius) 0; }}
-
-.stat-card::before {{
-  content: '';
-  position: absolute;
-  top: 0; left: 0; right: 0;
-  height: 2px;
-  background: linear-gradient(90deg, transparent, var(--accent), transparent);
-  opacity: 0;
-  transition: opacity var(--transition);
-}}
-
-.stat-card:hover::before {{ opacity: 1; }}
-
-.stat-value {{
-  font-family: var(--font-display);
-  font-size: 32px;
-  font-weight: 800;
-  color: var(--accent);
-  letter-spacing: -0.02em;
-  line-height: 1;
-  margin-bottom: 4px;
-}}
-
-.stat-label {{
-  font-size: 12px;
-  color: var(--text3);
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
-  font-weight: 500;
-}}
-
-/* ── CONTROLS ─────────────────────────────────── */
-.controls {{
-  max-width: 1400px;
-  margin: 0 auto 28px;
-  padding: 0 40px;
-  display: grid;
-  grid-template-columns: 1fr auto auto auto;
-  gap: 12px;
-  align-items: center;
-}}
-
-.search-wrap {{
-  position: relative;
-}}
-
-.search-icon {{
-  position: absolute;
-  left: 16px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: var(--text3);
-  font-size: 16px;
-  pointer-events: none;
-}}
-
-.search-input {{
-  width: 100%;
-  padding: 13px 16px 13px 44px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  color: var(--text);
-  font-family: var(--font-body);
-  font-size: 14px;
-  outline: none;
-  transition: border-color var(--transition), box-shadow var(--transition);
-}}
-
-.search-input::placeholder {{ color: var(--text3); }}
-
-.search-input:focus {{
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-glow);
-}}
-
-.select-wrap select {{
-  appearance: none;
-  padding: 13px 36px 13px 16px;
-  background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%238a9bb5' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat calc(100% - 14px) center;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  color: var(--text);
-  font-family: var(--font-body);
-  font-size: 14px;
-  cursor: pointer;
-  outline: none;
-  min-width: 160px;
-  transition: border-color var(--transition);
-}}
-
-.select-wrap select:focus {{ border-color: var(--accent); }}
-.select-wrap select option {{ background: var(--surface2); }}
-
-.sort-wrap select {{
-  appearance: none;
-  padding: 13px 36px 13px 16px;
-  background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%238a9bb5' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat calc(100% - 14px) center;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  color: var(--text);
-  font-family: var(--font-body);
-  font-size: 14px;
-  cursor: pointer;
-  outline: none;
-  min-width: 160px;
-  transition: border-color var(--transition);
-}}
-
-.sort-wrap select:focus {{ border-color: var(--accent); }}
-.sort-wrap select option {{ background: var(--surface2); }}
-
-/* ── COMPANY FILTER PILLS ─────────────────────── */
-.company-filters {{
-  max-width: 1400px;
-  margin: 0 auto 24px;
-  padding: 0 40px;
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}}
-
-.cpill {{
-  padding: 6px 14px;
-  border: 1px solid var(--border);
-  border-radius: 100px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text2);
-  cursor: pointer;
-  transition: all var(--transition);
-  background: transparent;
-  font-family: var(--font-body);
-  white-space: nowrap;
-}}
-
-.cpill:hover {{
-  border-color: var(--accent);
-  color: var(--accent);
-  background: var(--accent-glow);
-}}
-
-.cpill.active {{
-  border-color: var(--accent);
-  color: var(--accent);
-  background: var(--accent-glow);
-}}
-
-/* ── RESULTS COUNT ────────────────────────────── */
-.results-meta {{
-  max-width: 1400px;
-  margin: 0 auto 20px;
-  padding: 0 40px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}}
-
-.results-count {{
-  font-size: 13px;
-  color: var(--text3);
-  font-weight: 300;
-}}
-
-.results-count strong {{
-  color: var(--text);
-  font-weight: 500;
-}}
-
-/* ── GRID ─────────────────────────────────────── */
-.grid {{
-  max-width: 1400px;
-  margin: 0 auto;
-  padding: 0 40px 60px;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
-  gap: 16px;
-}}
-
-/* ── CARD ─────────────────────────────────────── */
-.card {{
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: 22px 22px 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  transition: border-color var(--transition), transform var(--transition), box-shadow var(--transition);
-  cursor: default;
-  position: relative;
-  overflow: hidden;
-}}
-
-.card::after {{
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: linear-gradient(135deg, var(--accent-glow) 0%, transparent 60%);
-  opacity: 0;
-  transition: opacity var(--transition);
-  pointer-events: none;
-}}
-
-.card:hover {{
-  border-color: var(--border2);
-  transform: translateY(-2px);
-  box-shadow: 0 8px 40px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(0, 212, 255, 0.08);
-}}
-
-.card:hover::after {{ opacity: 1; }}
-
-.card.hidden {{ display: none !important; }}
-
-/* card top */
-.card-top {{
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}}
-
-.company-pill {{
-  font-family: var(--font-display);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--accent);
-  background: var(--accent-glow);
-  border: 1px solid rgba(0, 212, 255, 0.2);
-  padding: 4px 10px;
-  border-radius: 6px;
-  white-space: nowrap;
-}}
-
-.source-label {{
-  font-size: 11px;
-  color: var(--text3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}}
-
-/* card title */
-.card-title {{
-  font-family: var(--font-display);
-  font-size: 16px;
-  font-weight: 700;
-  line-height: 1.35;
-  letter-spacing: -0.01em;
-}}
-
-.card-title a {{
-  color: var(--text);
-  text-decoration: none;
-  transition: color var(--transition);
-}}
-
-.card-title a:hover {{ color: var(--accent); }}
-
-/* tags */
-.card-tags {{
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}}
-
-.tag {{
-  font-size: 11px;
-  padding: 3px 9px;
-  border-radius: 6px;
-  font-weight: 400;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 220px;
-}}
-
-.loc-tag     {{ background: rgba(255,255,255,0.05); color: var(--text2); border: 1px solid var(--border); }}
-.country-tag {{ background: rgba(240,192,96,0.1);   color: var(--gold);  border: 1px solid rgba(240,192,96,0.2); }}
-.date-tag    {{ background: rgba(0,212,255,0.08);   color: var(--accent2); border: 1px solid rgba(0,212,255,0.15); }}
-
-/* description */
-.card-desc {{
-  font-size: 13px;
-  color: var(--text2);
-  line-height: 1.65;
-  font-weight: 300;
-  flex: 1;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}}
-
-/* apply link */
-.apply-link {{
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--accent);
-  text-decoration: none;
-  padding: 9px 16px;
-  border: 1px solid rgba(0, 212, 255, 0.25);
-  border-radius: 8px;
-  background: var(--accent-glow);
-  align-self: flex-start;
-  transition: all var(--transition);
-  margin-top: auto;
-}}
-
-.apply-link:hover {{
-  background: rgba(0, 212, 255, 0.2);
-  border-color: rgba(0, 212, 255, 0.5);
-  gap: 10px;
-}}
-
-.arrow {{ transition: transform var(--transition); }}
-.apply-link:hover .arrow {{ transform: translateX(3px); }}
-
-/* ── EMPTY STATE ──────────────────────────────── */
-.empty {{
-  grid-column: 1 / -1;
-  padding: 80px 20px;
-  text-align: center;
-  color: var(--text3);
-  font-size: 15px;
-  display: none;
-}}
-
-.empty.visible {{ display: block; }}
-
-/* ── FOOTER ───────────────────────────────────── */
-.footer {{
-  max-width: 1400px;
-  margin: 0 auto;
-  padding: 0 40px 40px;
-  border-top: 1px solid var(--border);
-  padding-top: 24px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 12px;
-  color: var(--text3);
-}}
-
-/* ── SCROLLBAR ────────────────────────────────── */
-::-webkit-scrollbar {{ width: 6px; }}
-::-webkit-scrollbar-track {{ background: var(--bg); }}
-::-webkit-scrollbar-thumb {{ background: var(--border2); border-radius: 3px; }}
-
-/* ── RESPONSIVE ───────────────────────────────── */
-@media (max-width: 768px) {{
-  .header, .stats-bar, .controls, .company-filters,
-  .results-meta, .grid, .footer {{ padding-left: 20px; padding-right: 20px; }}
-  .controls {{ grid-template-columns: 1fr; }}
-  .stats-bar {{ flex-direction: column; gap: 2px; }}
-  .stat-card:first-child {{ border-radius: var(--radius) var(--radius) 0 0; }}
-  .stat-card:last-child  {{ border-radius: 0 0 var(--radius) var(--radius); }}
-  .grid {{ grid-template-columns: 1fr; }}
-}}
-</style>
-</head>
-<body>
-
-<!-- HEADER -->
-<header class="header">
-  <div class="header-eyebrow">MENA Region · Auto-updated daily</div>
-  <h1>Automation Industry<br><span class="highlight">Job Intelligence</span></h1>
-  <p class="header-sub">
-    All open roles at Honeywell, ABB, Emerson, Rockwell Automation,
-    Siemens, Schneider Electric &amp; Yokogawa across the Arab world
-    and GCC — updated every morning.
-  </p>
-</header>
-
-<!-- STATS -->
-<div class="stats-bar">
-  <div class="stat-card">
-    <div class="stat-value" id="s-total">{total_db}</div>
-    <div class="stat-label">Total tracked</div>
-  </div>
-  <div class="stat-card">
-    <div class="stat-value" id="s-shown">{rows_count}</div>
-    <div class="stat-label">Showing</div>
-  </div>
-  <div class="stat-card">
-    <div class="stat-value">{countries_count}</div>
-    <div class="stat-label">Countries</div>
-  </div>
-  <div class="stat-card">
-    <div class="stat-value">{last_updated_short}</div>
-    <div class="stat-label">Last updated</div>
-  </div>
-</div>
-
-<!-- CONTROLS -->
-<div class="controls">
-  <div class="search-wrap">
-    <span class="search-icon">🔍</span>
-    <input class="search-input" id="search" type="text"
-           placeholder="Search title, location, description…" oninput="render()">
-  </div>
-  <div class="select-wrap">
-    <select id="country-filter" onchange="render()">
-      <option value="">All countries</option>
-      {country_opts}
-    </select>
-  </div>
-  <div class="sort-wrap">
-    <select id="sort-select" onchange="render()">
-      <option value="found-desc">Newest found</option>
-      <option value="found-asc">Oldest found</option>
-      <option value="posted-desc">Newest posted</option>
-      <option value="posted-asc">Oldest posted</option>
-      <option value="title-asc">Title A–Z</option>
-      <option value="company-asc">Company A–Z</option>
-    </select>
-  </div>
-</div>
-
-<!-- COMPANY PILLS -->
-<div class="company-filters">
-  <button class="cpill active" onclick="setCompany(this, '')">All companies</button>
-  {company_pills_html}
-</div>
-
-<!-- RESULTS META -->
-<div class="results-meta">
-  <div class="results-count" id="results-count">Loading…</div>
-</div>
-
-<!-- GRID -->
-<div class="grid" id="grid">
-  {cards}
-  <div class="empty" id="empty">No jobs match your filters.</div>
-</div>
-
-<!-- FOOTER -->
-<footer class="footer">
-  <span>Sources: ABB · Honeywell · Emerson · Rockwell · Yokogawa · Siemens · Schneider · LinkedIn · Indeed · Bayt · Wuzzuf</span>
-  <span>Last updated: {last_updated_full}</span>
-</footer>
-
-<script>
-let activeCompany = '';
-
-function setCompany(el, c) {{
-  activeCompany = c;
-  document.querySelectorAll('.cpill').forEach(p => p.classList.remove('active'));
-  el.classList.add('active');
-  render();
-}}
-
-function render() {{
-  const q       = document.getElementById('search').value.toLowerCase().trim();
-  const country = document.getElementById('country-filter').value;
-  const sort    = document.getElementById('sort-select').value;
-
-  const cards = Array.from(document.querySelectorAll('.card'));
-
-  // Filter
-  let visible = [];
-  cards.forEach(c => {{
-    const text = c.innerText.toLowerCase();
-    const matchQ  = !q       || text.includes(q);
-    const matchCo = !activeCompany || c.dataset.company === activeCompany;
-    const matchCu = !country || c.dataset.country   === country;
-    const show = matchQ && matchCo && matchCu;
-    c.classList.toggle('hidden', !show);
-    if (show) visible.push(c);
-  }});
-
-  // Sort
-  const grid = document.getElementById('grid');
-  visible.sort((a, b) => {{
-    switch (sort) {{
-      case 'found-desc':   return b.dataset.found.localeCompare(a.dataset.found);
-      case 'found-asc':    return a.dataset.found.localeCompare(b.dataset.found);
-      case 'posted-desc':  return (b.dataset.posted||'').localeCompare(a.dataset.posted||'');
-      case 'posted-asc':   return (a.dataset.posted||'').localeCompare(b.dataset.posted||'');
-      case 'title-asc':    return a.querySelector('.card-title').innerText.localeCompare(b.querySelector('.card-title').innerText);
-      case 'company-asc':  return a.dataset.company.localeCompare(b.dataset.company);
-      default: return 0;
-    }}
-  }});
-
-  visible.forEach(c => grid.appendChild(c));
-
-  // Count
-  const n = visible.length;
-  document.getElementById('results-count').innerHTML =
-    `Showing <strong>${{n}}</strong> of <strong>{total_db}</strong> jobs`;
-  document.getElementById('s-shown').textContent = n;
-
-  // Empty state
-  document.getElementById('empty').classList.toggle('visible', n === 0);
-}}
-
-render();
-</script>
-</body>
-</html>"""
-
-    with open(HTML_PATH, "w", encoding="utf-8") as f:
-        f.write(html)
-    print(f"📄 HTML saved → {HTML_PATH}")
-
-
-# ─────────────────────────────────────────────
-# MAIN
-# ─────────────────────────────────────────────
-
-if __name__ == "__main__":
-    print("=" * 60)
-    print("  MENA Automation Job Tracker  v3")
-    print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M UTC')}")
-    print("=" * 60)
-
-    conn      = init_db()
-    total_new = 0
-    all_jobs  = []
-
-    print("\n── DIRECT CAREER SITES ─────────────────────────────────")
-    all_jobs.extend(scrape_abb())
-    all_jobs.extend(scrape_workday_company(WORKDAY_COMPANIES[0]))
-    all_jobs.extend(scrape_workday_company(WORKDAY_COMPANIES[1]))
-    all_jobs.extend(scrape_oracle_company(ORACLE_COMPANIES[0]))
-    all_jobs.extend(scrape_oracle_company(ORACLE_COMPANIES[1]))
-    all_jobs.extend(scrape_siemens())
-    all_jobs.extend(scrape_schneider())
-
-    new_direct = save_jobs(conn, all_jobs)
-    total_new += new_direct
-    print(f"\n  Saved {new_direct} new from direct sites")
-
-    print("\n── JOB BOARDS ───────────────────────────────────────────")
-    board_jobs = scrape_job_boards()
-    new_boards = save_jobs(conn, board_jobs)
-    total_new += new_boards
-    print(f"\n  Saved {new_boards} new from job boards")
-
-    total_db = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
-    print(f"\n{'─'*60}")
-    print(f"  ✅ New this run  : {total_new}")
-    print(f"  📦 Total in DB   : {total_db}")
-    print(f"{'─'*60}")
-
-    generate_html(conn)
-    conn.close()
-    print("\n🏁 Done.")
+    export_report(conn, HTML_PATH)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Track instrumentation and control engineering jobs across MENA.')
+    parser.add_argument('--countries', nargs='+', choices=[c for c, _ in MENA_COUNTRIES])
+    parser.add_argument('--terms', nargs='+')
+    parser.add_argument('--sites', nargs='+', choices=['linkedin','indeed','bayt'], default=['linkedin','indeed','bayt'])
+    parser.add_argument('--results', type=int, default=100)
+    parser.add_argument('--hours-old', type=int, default=720)
+    parser.add_argument('--delay', type=float, default=2)
+    parser.add_argument('--skip-direct', action='store_true')
+    parser.add_argument('--report-only', action='store_true')
+    args = parser.parse_args()
+    conn = init_db()
+    try:
+        if not args.report_only:
+            if not args.skip_direct:
+                sources = [scrape_abb, *[lambda cfg=cfg: scrape_workday_company(cfg) for cfg in WORKDAY_COMPANIES],
+                           *[lambda cfg=cfg: scrape_oracle_company(cfg) for cfg in ORACLE_COMPANIES], scrape_siemens, scrape_schneider]
+                for scrape in sources:
+                    jobs = scrape()
+                    if args.countries:
+                        jobs = [j for j in jobs if j['country'] in args.countries]
+                    save_jobs(conn, jobs)
+            jobs = scrape_job_boards(args.countries, args.terms, args.sites, args.results, args.hours_old, args.delay)
+            print(f'New listings: {save_jobs(conn, jobs)}')
+        generate_html(conn)
+    finally:
+        conn.close()
+
+
+if __name__ == '__main__':
+    main()
